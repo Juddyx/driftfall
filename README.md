@@ -9,11 +9,28 @@ shapes, no image/audio files; sounds are synthesized with WebAudio).
 
 ## Run
 
-No install step and no dependencies.
+**Offline (you vs 31 bots)** needs no install:
 
 - **Play the single file:** `npm run build`, then open `dist/index.html` in a browser.
   It also works when served from any static host, including on phones.
-- **During development:** open `index.html` directly, which loads `sim.js` and `client.js`.
+- **During development:** open `index.html` directly, which loads `sim.js`, `netcode.js` and `client.js`.
+
+**Online** needs Node 18+ and one dependency (`ws`):
+
+```bash
+npm install
+```
+
+```bash
+npm start            # builds, then serves the game + WebSocket server on http://localhost:8080
+```
+
+Open `http://<your-ip>:8080/` on each device. When the page comes from the server,
+the menu shows a name field and a **Play online** button; "Practice vs bots" still
+works offline. The lobby starts 15 s after the first player joins (or as soon as
+32 are in), and bots fill the empty slots. Server options:
+`node server/server.js --port 8080 --lobby-wait 15 --replays replays/`.
+`GET /stats` returns tick timing, bandwidth and connection counts.
 
 Controls:
 
@@ -45,15 +62,33 @@ It checks and exits non-zero on failure:
 - **no stuck bots**: a bot pushing into a wall for 4 s, or a bot not fighting/camping yet staying in a 60-unit area for 20 s
 - determinism: the same seed gives the same final state
 
+Online test:
+
+```bash
+npm run loadtest:quick   # 8 clients, 1 match at 2x speed, ~2 min
+```
+
+```bash
+npm run loadtest         # 32 clients, 20 consecutive matches, real time, 100-150 ms ping (~90 min)
+```
+
+```bash
+node server/replay.js replays/match-1.json   # re-simulate a recorded match
+```
+
 ## Layout
 
 | File | What |
 |---|---|
-| `sim.js` | The whole game simulation. No DOM, no `Math.random`, no timers. Seeded RNG in the state, fixed 60 Hz `step(state, inputs)`. UMD: `require('./sim.js')` in Node, `window.Sim` in the browser. This is the file the Phase 1 server will run. |
-| `client.js` | Rendering (canvas), input (keyboard/mouse/touch), HUD, screens, sound. It only reads state and passes inputs to `Sim.step`. |
+| `sim.js` | The whole game simulation. No DOM, no `Math.random`, no timers. Seeded RNG in the state, fixed 60 Hz `step(state, inputs)`. UMD: `require('./sim.js')` in Node, `window.Sim` in the browser. The server runs this same file. |
+| `netcode.js` | Shared network protocol: snapshot encoding (server), prediction, reconciliation and interpolation (client). UMD like `sim.js`. |
+| `client.js` | Rendering (canvas), input (keyboard/mouse/touch), HUD, screens, sound, online mode. It only reads state and passes inputs on. |
 | `index.html` | Page shell and CSS. |
-| `build.js` | Inlines `sim.js` + `client.js` into `dist/index.html`. |
+| `build.js` | Inlines `sim.js` + `netcode.js` + `client.js` into `dist/index.html`. |
 | `test.js` | Bot-only balance and health test. |
+| `server/server.js` | Authoritative game server (HTTP + WebSocket on one port). |
+| `server/loadtest.js` | Simulated players over real WebSockets with artificial latency. |
+| `server/replay.js` | Re-simulates a recorded match from its inputs and checks the final state hash. |
 
 Input format (one per human per tick): `{ mx, my, aim, fire, slot, interact, reload }`.
 `interact` and `reload` are counters (the sim acts when they change), so repeating
@@ -105,6 +140,43 @@ Bug fixes the stuck-bot check caught along the way:
 
 Knobs live in `Sim.TUNING` (bot behaviour) and `Sim.ZONE` (zone schedule).
 
+## Netcode decisions (Phase 1)
+
+- **Authoritative server, inputs only.** Clients send one input per local 60 Hz tick
+  `{q: seq, mx, my, a, f, sl, it, rl}`. The server validates and clamps it, and nothing
+  else from the client affects the game.
+- **One input per server tick per player.** If a client's input is late, the player
+  stands still for that tick but keeps aiming and firing. If more than 6 inputs are queued
+  (a lag burst), the oldest are dropped, so latency stays bounded. Out-of-order or
+  duplicate inputs are ignored.
+- **Snapshots at 20 Hz, per client.** Each snapshot includes:
+  - only what's within 1400 units of the player (or of the player being spectated)
+  - pickups as add/remove deltas
+  - your own player at full precision
+  - events that are global (kills, zone, drops) or nearby.
+
+  Players hidden in bushes aren't sent at all unless the viewer is close, so a modified
+  client can't see them.
+- **Prediction.** Your own movement runs locally through `Sim.moveStep`, the same function
+  the server uses. Inputs are quantised before both predicting and sending, so both ends
+  compute identical numbers. Each snapshot carries the last acknowledged input; the client
+  resets to the server position and replays unacknowledged inputs. Remaining corrections
+  are blended out over about 100 ms, and anything above 120 units snaps.
+- **Interpolation.** Everyone else is drawn 6 ticks (100 ms) in the past, between two
+  snapshots. The server clock estimate follows the earliest-arriving snapshot. Bullets move
+  in straight lines from the last snapshot. Events are released when render time reaches
+  them, except events about you, which show at once.
+- **Instant feel.** Your own gunshot sound and muzzle flash play locally when you fire.
+  Bullets and damage stay server-side.
+- **Disconnects.** A player who leaves or drops mid-match is taken over by a bot, using the
+  match RNG so the outcome stays deterministic.
+- **Replays prove there is no desync.** The server records the inputs it actually used
+  (only when they change) plus bot takeovers, with the final state hash. Re-simulating
+  offline must reproduce the hash exactly; the load test checks this for every match.
+- **Bandwidth.** About 11–12 KB/s per client downstream as JSON (about 370 KB/s for a
+  full 32-player match). A binary encoding and delta-compressed players would cut this a
+  lot, and are worth doing before paying for hosting.
+
 ## Playtest (Phase 0 "done" check)
 
 Goal: **5 people each play 10 matches without being told how, and most want another game.**
@@ -129,8 +201,7 @@ play-again flows on desktop and phone viewports.
 
 ## Roadmap
 
-- **Phase 0 (current):** offline prototype, you vs 31 bots.
-- **Phase 1 (after playtest):** Node WebSocket server running `sim.js` authoritatively.
-  Clients send inputs and receive snapshots, with client-side prediction and
-  interpolation. A lobby fills empty slots with bots after ~15 s. Load test with 32
-  simulated clients.
+- **Phase 0 (done, awaiting playtest):** offline prototype, you vs 31 bots.
+- **Phase 1 (in progress):** online play. Done: authoritative server, prediction and
+  interpolation, lobby with bot fill, load test. Not done: hosting on a public server
+  (costs money, not set up) and a playtest over real mobile networks.
