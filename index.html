@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#16324a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Driftfall</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #16324a; overscroll-behavior: none; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #fff;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+  canvas { position: fixed; inset: 0; display: block; touch-action: none; cursor: crosshair; }
+  #ui { position: fixed; inset: 0; pointer-events: none; display: flex; flex-direction: column; justify-content: space-between; align-items: center; }
+  #ui > * { pointer-events: auto; }
+  .bar { width: 100%; box-sizing: border-box; display: flex; align-items: center; justify-content: center; gap: 12px;
+    padding: max(10px, env(safe-area-inset-top)) 16px 10px; text-align: center; flex-wrap: wrap; }
+  .bar.bottom { padding: 10px 16px max(12px, env(safe-area-inset-bottom)); }
+  .title { font-weight: 900; letter-spacing: 3px; font-size: clamp(22px, 5vmin, 40px);
+    text-shadow: 0 3px 0 #0b1c2b, 0 0 18px rgba(255, 224, 102, .45); color: #ffe066; }
+  .sub { font-size: clamp(13px, 2.6vmin, 18px); opacity: .92; text-shadow: 0 2px 0 #0b1c2b; }
+  .stats { font-size: 12px; opacity: .7; width: 100%; }
+  button { font: inherit; font-weight: 800; font-size: clamp(15px, 3vmin, 20px); border: 0; border-radius: 14px; padding: 12px 22px;
+    color: #1b1b1b; background: #ffe066; box-shadow: 0 4px 0 #b8962e; cursor: pointer; touch-action: manipulation; min-height: 48px; }
+  button:active { transform: translateY(3px); box-shadow: 0 1px 0 #b8962e; }
+  button.alt { background: #e3ecf5; box-shadow: 0 4px 0 #8aa0b6; }
+  button.alt:active { box-shadow: 0 1px 0 #8aa0b6; }
+  .panel { margin: auto; background: rgba(10, 24, 38, .86); border-radius: 20px; padding: 22px 26px; text-align: center;
+    box-shadow: 0 10px 40px rgba(0,0,0,.45); max-width: min(92vw, 460px); box-sizing: border-box; }
+  .panel .big { font-size: clamp(38px, 10vmin, 72px); font-weight: 900; line-height: 1; margin: 4px 0 6px; }
+  .panel .big small { font-size: .4em; opacity: .7; font-weight: 700; }
+  .panel .line { margin: 6px 0; font-size: clamp(14px, 2.8vmin, 18px); }
+  .panel .row { display: flex; justify-content: center; gap: 22px; margin: 14px 0 18px; }
+  .panel .row div b { display: block; font-size: 26px; }
+  .panel .row div span { font-size: 12px; opacity: .7; text-transform: uppercase; letter-spacing: 1px; }
+  .panel .btns { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+  .win { color: #ffe066; }
+  .hidden { display: none !important; }
+  #mute { position: fixed; left: 8px; bottom: max(8px, env(safe-area-inset-bottom)); min-height: 0; padding: 6px 10px; font-size: 13px;
+    border-radius: 10px; background: rgba(255,255,255,.18); color: #fff; box-shadow: none; pointer-events: auto; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="ui"></div>
+<button id="mute" class="hidden" aria-label="Toggle sound">Sound: on</button>
+<script src="sim.js"></script>
+<script src="client.js"></script>
+</body>
+</html>

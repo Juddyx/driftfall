@@ -72,7 +72,7 @@
   const NAME_B = ['Mango', 'Waffle', 'Badger', 'Pickle', 'Noodle', 'Otter', 'Pebble', 'Muffin', 'Goose', 'Taco',
     'Biscuit', 'Walrus', 'Turnip', 'Beetle', 'Pancake', 'Gecko', 'Nugget', 'Puffin', 'Yeti', 'Sprout'];
   const COLORS = ['#ff6b6b', '#4ecdc4', '#a29bfe', '#ffa94d', '#74c0fc', '#f783ac', '#69db7c', '#e599f7',
-    '#ffd43b', '#63e6be', '#ff8787', '#91a7ff', '#c0eb75', '#fab005', '#66d9e8', '#da77f2'];
+    '#ced4da', '#63e6be', '#ff8787', '#91a7ff', '#c0eb75', '#b197fc', '#66d9e8', '#da77f2'];  // no yellow: that's you
 
   // ---------------------------------------------------------------------- rng
   // mulberry32; the state lives in obj.rng (an int32) so it serializes.
@@ -794,7 +794,9 @@
     if (p.drop > 0) return;
 
     // weapon slot switch
-    if ((inp.slot === 0 || inp.slot === 1) && inp.slot !== p.cur && p.slots[inp.slot]) {
+    // (never switch onto an empty gun while holding a loaded one: avoids flip-flopping with auto-switch)
+    if ((inp.slot === 0 || inp.slot === 1) && inp.slot !== p.cur && p.slots[inp.slot] &&
+        (hasAmmo(p.slots[inp.slot]) || !hasAmmo(p.slots[p.cur]))) {
       p.cur = inp.slot; p.reloadT = 0; p.fireCd = Math.max(p.fireCd, 0.2);
     }
     // interact = swap the current weapon with one on the ground
