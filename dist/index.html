@@ -37,6 +37,9 @@
   .panel .btns { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
   .win { color: #ffe066; }
   .hidden { display: none !important; }
+  input.name { font: inherit; font-size: 16px; padding: 11px 14px; border-radius: 12px; border: 2px solid rgba(255,255,255,.25);
+    background: rgba(10,24,38,.7); color: #fff; width: 150px; min-height: 48px; box-sizing: border-box; }
+  input.name:focus { outline: none; border-color: #ffe066; }
   #mute { position: fixed; left: 8px; bottom: max(8px, env(safe-area-inset-bottom)); min-height: 0; padding: 6px 10px; font-size: 13px;
     border-radius: 10px; background: rgba(255,255,255,.18); color: #fff; box-shadow: none; pointer-events: auto; }
 </style>
@@ -825,19 +828,7 @@
       p.drop = Math.max(0, p.drop - DT);
       if (p.drop === 0) s.events.push({ t: 'land', id: p.id });
     }
-    // movement
-    let mx = +inp.mx || 0, my = +inp.my || 0;
-    const len = Math.hypot(mx, my);
-    if (len > 1) { mx /= len; my /= len; }
-    const w = curWeapon(p);
-    const mul = (w ? WEAPONS[w.type].moveMul : 1) * (p.drop > 0 ? 0.55 : 1);
-    const ox = p.x, oy = p.y;
-    p.x += mx * SPEED * mul * DT;
-    p.y += my * SPEED * mul * DT;
-    resolveObstacles(s.map, p);
-    p.moving = len > 0.1;
-    p.moved = Math.hypot(p.x - ox, p.y - oy);
-    p.wantMove = Math.min(len, 1) * SPEED * mul * DT;
+    moveStep(s.map, p, +inp.mx || 0, +inp.my || 0);
     if (typeof inp.aim === 'number' && isFinite(inp.aim)) p.angle = inp.aim;
     if (p.drop > 0) return;
 
@@ -876,6 +867,22 @@
     if (inp.fire && p.fireCd <= 0) fire(s, p);
     const cw2 = curWeapon(p);
     if (cw2 && cw2.mag === 0 && cw2.ammo > 0 && p.reloadT <= 0) p.reloadT = WEAPONS[cw2.type].reload;
+  }
+
+  // Movement for one tick. Shared with client-side prediction, so it must only
+  // touch p.x, p.y, p.moving, p.moved, p.wantMove and read p.drop/p.slots/p.cur.
+  function moveStep(map, p, mx, my) {
+    const len = Math.hypot(mx, my);
+    if (len > 1) { mx /= len; my /= len; }
+    const w = p.slots[p.cur];
+    const mul = (w ? WEAPONS[w.type].moveMul : 1) * (p.drop > 0 ? 0.55 : 1);
+    const ox = p.x, oy = p.y;
+    p.x += mx * SPEED * mul * DT;
+    p.y += my * SPEED * mul * DT;
+    resolveObstacles(map, p);
+    p.moving = len > 0.1;
+    p.moved = Math.hypot(p.x - ox, p.y - oy);
+    p.wantMove = Math.min(len, 1) * SPEED * mul * DT;
   }
 
   function fire(s, p) {
@@ -1464,6 +1471,29 @@
     return inp;
   }
 
+  // A disconnected human is handed to a bot (deterministic: uses the match RNG).
+  function takeOverWithBot(s, id) {
+    const p = s.players[id];
+    if (!p || !p.human) return;
+    p.human = false;
+    p.bot = newBot(s, id);
+  }
+
+  // Compact fingerprint of the full match state (determinism / replay checks).
+  function hashState(s) {
+    let h = 2166136261;
+    const add = (v) => { h ^= Math.round(v * 1000) | 0; h = Math.imul(h, 16777619); };
+    add(s.tick); add(s.aliveCount); add(s.rng);
+    for (const p of s.players) {
+      add(p.x); add(p.y); add(p.hp); add(p.shield); add(p.kills); add(p.angle); add(p.alive ? 1 : 0);
+      for (const w of p.slots) if (w) { add(w.mag); add(w.ammo); }
+    }
+    for (const k of s.pickups) { add(k.id); add(k.x); add(k.y); }
+    for (const b of s.projectiles) { add(b.id); add(b.x); add(b.y); }
+    add(s.zone.x); add(s.zone.y); add(s.zone.r);
+    return (h >>> 0).toString(16).padStart(8, '0');
+  }
+
   // remember previous positions (used by bots to lead their aim)
   const _step = step;
   function stepWithHistory(s, inputs) {
@@ -1476,8 +1506,328 @@
     TUNING, TICK_RATE, DT, MAP_SIZE, PLAYER_R, PICKUP_R, MAX_HP, MAX_SHIELD, WEAPONS, GUN_TYPES, ZONE,
     BUSH_REVEAL_DIST, DROP_TIME, CELL, GRID_N,
     getMap, createMatch, step: stepWithHistory, nearestWalkable, isWalkable, hasLOS, findPath,
+    moveStep, takeOverWithBot, hashState, SPEED,
     curWeapon, hasAmmo, rngNext: rnd, dist,
   };
+});
+
+</script>
+<script>
+/*
+ * Driftfall — network protocol, shared by server, browser client and load test.
+ *
+ * Server -> client: per-client snapshots at 20 Hz (every 3 sim ticks) with
+ *   interest management (only things near the player), pickup deltas and events.
+ * Client -> server: one input per local 60 Hz tick, with a sequence number.
+ * Client: predicts its own movement with Sim.moveStep (the exact server code),
+ *   reconciles on every snapshot, and renders everyone else interpolated
+ *   INTERP_TICKS in the past.
+ */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('./sim.js'));
+  else root.Net = factory(root.Sim);
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (Sim) {
+  'use strict';
+
+  const SNAP_EVERY = 3;          // ticks between snapshots (20 Hz)
+  const INTEREST_R = 1400;       // world units around the player that get sent
+  const INTERP_TICKS = 6;        // others are drawn 100 ms in the past
+  const WTYPES = ['fists'].concat(Sim.GUN_TYPES);
+  const WIDX = {}; WTYPES.forEach((t, i) => { WIDX[t] = i; });
+  const KINDS = ['weapon', 'ammo', 'health', 'shield'];
+  const KIDX = { weapon: 0, ammo: 1, health: 2, shield: 3 };
+  const STAGES = ['wait', 'shrink', 'done'];
+  const GLOBAL_EVENTS = { kill: 1, zone: 1, drop_incoming: 1, drop_landed: 1, over: 1 };
+
+  let Net_DEBUG = null;
+  const r1 = (v) => Math.round(v * 10) / 10;
+  const r2 = (v) => Math.round(v * 100) / 100;
+  const r3 = (v) => Math.round(v * 1000) / 1000;
+
+  // ------------------------------------------------------------- inputs
+  /** Quantise an input the same way on both ends (prediction must match the server). */
+  function packInput(seq, inp) {
+    return { t: 'i', q: seq, mx: r3(inp.mx || 0), my: r3(inp.my || 0), a: r3(inp.aim || 0),
+      f: inp.fire ? 1 : 0, sl: inp.slot === 0 || inp.slot === 1 ? inp.slot : -1, it: inp.interact | 0, rl: inp.reload | 0 };
+  }
+  /** Server side: validate an untrusted input message into a sim input. */
+  function unpackInput(m) {
+    const num = (v, lo, hi) => (typeof v === 'number' && isFinite(v) ? Math.max(lo, Math.min(hi, v)) : 0);
+    return {
+      seq: Number.isInteger(m.q) ? m.q : -1,
+      inp: { mx: num(m.mx, -1, 1), my: num(m.my, -1, 1), aim: num(m.a, -10, 10), fire: m.f === 1,
+        slot: m.sl === 0 || m.sl === 1 ? m.sl : -1, interact: Number.isInteger(m.it) ? m.it : 0, reload: Number.isInteger(m.rl) ? m.rl : 0 },
+    };
+  }
+
+  // ------------------------------------------------------------- server
+  const encWeapon = (w) => (w ? [WIDX[w.type], w.mag, w.ammo] : 0);
+  const encPickup = (k) => [k.id, KIDX[k.kind], k.type ? WIDX[k.type] : 0, r1(k.x), r1(k.y), k.gold ? 1 : 0];
+
+  function encodeStart(s, playerId) {
+    return {
+      t: 'start', id: playerId, seed: s.seed, mapSeed: s.mapSeed, k: s.tick,
+      roster: s.players.map(p => [p.name, p.color]),
+      pickups: s.pickups.map(encPickup),
+    };
+  }
+
+  /** One per match on the server. */
+  class SnapshotEncoder {
+    constructor(s) {
+      this.known = new Set(s.pickups.map(k => k.id));
+      this.events = [];
+    }
+    /** call after every Sim.step */
+    collect(s) {
+      for (const e of s.events) { const c = Object.assign({}, e); c.k = s.tick; this.events.push(c); }
+    }
+    /** call once per snapshot interval, before forClient */
+    beginSnapshot(s) {
+      const add = [], cur = new Set();
+      for (const k of s.pickups) { cur.add(k.id); if (!this.known.has(k.id)) add.push(encPickup(k)); }
+      const rem = [];
+      for (const id of this.known) if (!cur.has(id)) rem.push(id);
+      this.known = cur;
+      this.delta = { add, rem };
+    }
+    endSnapshot() { this.events = []; }
+
+    /** Who a client's camera is on: themselves, or who they spectate after dying. */
+    static focusFor(s, id, prev) {
+      const me = s.players[id];
+      if (me.alive) return id;
+      const cand = prev >= 0 && s.players[prev].alive ? prev : (me.killer >= 0 && s.players[me.killer].alive ? me.killer : -1);
+      if (cand >= 0) return cand;
+      let best = -1;
+      for (const p of s.players) if (p.alive && (best < 0 || p.kills > s.players[best].kills)) best = p.id;
+      return best < 0 ? id : best;
+    }
+
+    forClient(s, id, ack, focusId) {
+      const me = s.players[id], f = s.players[focusId];
+      const R2 = INTEREST_R * INTEREST_R;
+      const near = (x, y) => (x - f.x) * (x - f.x) + (y - f.y) * (y - f.y) < R2;
+      const z = s.zone;
+      const players = [];
+      for (const q of s.players) {
+        if (!q.alive || q.id === id || !near(q.x, q.y)) continue;
+        // hidden in a bush: not even sent, unless close to the viewer
+        if (q.hidden && q.id !== focusId && Math.hypot(q.x - f.x, q.y - f.y) > Sim.BUSH_REVEAL_DIST) continue;
+        const w = q.slots[q.cur];
+        const flags = (q.hidden ? 1 : 0) | (q.moving ? 2 : 0) | (q.fireCd > 0.3 ? 4 : 0);
+        players.push([q.id, r1(q.x), r1(q.y), r2(q.angle), Math.ceil(q.hp), Math.ceil(q.shield), flags,
+          w && Sim.hasAmmo(w) ? WIDX[w.type] : 0, r2(q.drop), q.kills]);
+      }
+      const proj = [];
+      for (const b of s.projectiles) {
+        if (near(b.x, b.y)) proj.push([b.id, WIDX[b.type], r1(b.x), r1(b.y), r1(b.vx), r1(b.vy), r1(b.travel), b.range]);
+      }
+      const events = [];
+      for (const e of this.events) {
+        if (GLOBAL_EVENTS[e.t] || e.id === id || e.by === id) { events.push(e); continue; }
+        let x = e.x, y = e.y;
+        if (x === undefined && e.id !== undefined) { const p = s.players[e.id]; x = p.x; y = p.y; }
+        if (x !== undefined && near(x, y)) events.push(e);
+      }
+      const msg = {
+        t: 's', k: s.tick, a: ack, n: s.aliveCount, o: s.over ? 1 : 0, w: s.winner, f: focusId,
+        z: [r1(z.x), r1(z.y), r1(z.r), r1(z.nx), r1(z.ny), r1(z.nr), STAGES.indexOf(z.stage), r2(z.tEnd), z.phase],
+        // own player at full precision (prediction is reconciled against it)
+        m: [me.x, me.y, Math.ceil(me.hp), Math.ceil(me.shield), me.cur, encWeapon(me.slots[0]), encWeapon(me.slots[1]),
+          r2(me.reloadT), r2(me.fireCd), me.drop, me.kills, Math.round(me.dmg), me.alive ? 1 : 0, me.place, r2(me.deathT), r2(me.angle), me.killer],
+        p: players, b: proj,
+        d: s.drops.map(d => [d.id, r1(d.x), r1(d.y), d.landT]),
+        e: events,
+      };
+      if (this.delta.add.length) msg.pa = this.delta.add;
+      if (this.delta.rem.length) msg.pr = this.delta.rem;
+      return msg;
+    }
+  }
+
+  // ------------------------------------------------------------- client
+  const decWeapon = (a) => (a ? { type: WTYPES[a[0]], mag: a[1], ammo: a[2] } : null);
+  const decPickup = (a) => ({ id: a[0], kind: KINDS[a[1]], type: a[1] === 0 ? WTYPES[a[2]] : undefined, x: a[3], y: a[4], gold: !!a[5] });
+  const lerp = (a, b, t) => a + (b - a) * t;
+  function lerpAngle(a, b, t) {
+    let d = b - a;
+    while (d > Math.PI) d -= 2 * Math.PI;
+    while (d < -Math.PI) d += 2 * Math.PI;
+    return a + d * t;
+  }
+
+  /**
+   * Client-side match state. Feed it server messages and local inputs; read
+   * `view`, which has the same shape the renderer uses for an offline match.
+   */
+  class NetClient {
+    constructor(start, nowMs) {
+      this.id = start.id;
+      this.map = Sim.getMap(start.mapSeed);
+      this.seq = 0;
+      this.pending = [];           // inputs not yet acknowledged: {seq, mx, my, x, y}
+      this.snaps = [];             // snapshot buffer for interpolation
+      this.latest = null;
+      this.offset = start.k - nowMs * 0.06;
+      this.haveClock = false;
+      this.evq = [];               // events waiting for render time
+      this.offX = 0; this.offY = 0; // visual smoothing of prediction corrections
+      this.stats = { snaps: 0, predN: 0, predSum: 0, predMax: 0, predBig: 0, gapMax: 0, lastArrive: 0 };
+      this.pred = { x: 0, y: 0, drop: Sim.DROP_TIME, slots: [null, null], cur: 0, moving: false, moved: 0, wantMove: 0 };
+      const pickups = new Map();
+      for (const a of start.pickups) { const k = decPickup(a); pickups.set(k.id, k); }
+      this.pickupMap = pickups;
+      this.view = {
+        map: this.map, tick: start.k, time: start.k / 60, events: [],
+        players: start.roster.map((r, i) => ({
+          id: i, name: r[0], color: r[1], alive: true, culled: true, x: 0, y: 0, px: 0, py: 0, angle: 0,
+          hp: 100, shield: 0, slots: [null, null], cur: 0, reloadT: 0, fireCd: 0, drop: Sim.DROP_TIME,
+          hidden: false, moving: false, kills: 0, dmg: 0, place: 0, deathT: 0, killer: -1,
+        })),
+        projectiles: [], pickups: Array.from(pickups.values()), drops: [],
+        zone: { x: 1500, y: 1500, r: 2200, nx: 1500, ny: 1500, nr: 1200, stage: 'wait', tEnd: 0, phase: 0, dps: 0 },
+        aliveCount: start.roster.length, over: false, winner: -1, stats: {},
+      };
+      this.started = false;        // true after the first snapshot
+      this.aim = 0;
+    }
+
+    /** Local 60 Hz tick: predict own movement and return the message to send. */
+    localInput(inp) {
+      const msg = packInput(++this.seq, inp);
+      this.aim = msg.a;
+      const me = this.view.players[this.id];
+      if (this.started && me.alive) {
+        const p = this.pred;
+        p.drop = Math.max(0, p.drop - Sim.DT);
+        Sim.moveStep(this.map, p, msg.mx, msg.my);
+        this.pending.push({ seq: msg.q, mx: msg.mx, my: msg.my, x: p.x, y: p.y });
+        if (this.pending.length > 240) this.pending.shift();
+      }
+      return msg;
+    }
+
+    onSnapshot(m, nowMs) {
+      const st = this.stats;
+      st.snaps++;
+      if (st.lastArrive) st.gapMax = Math.max(st.gapMax, nowMs - st.lastArrive);
+      st.lastArrive = nowMs;
+      // server clock: keep the earliest-arriving estimate, drift down slowly
+      const sample = m.k - nowMs * 0.06;
+      if (!this.haveClock || sample > this.offset || this.offset - sample > 40) { this.offset = sample; this.haveClock = true; }
+      else this.offset -= 0.02;
+
+      // pickups (applied immediately)
+      if (m.pa) for (const a of m.pa) { const k = decPickup(a); this.pickupMap.set(k.id, k); }
+      if (m.pr) for (const id of m.pr) this.pickupMap.delete(id);
+      if (m.pa || m.pr) this.view.pickups = Array.from(this.pickupMap.values());
+
+      // own player: reconcile prediction
+      const mm = m.m;
+      const p = this.pred;
+      const slots = [decWeapon(mm[5]), decWeapon(mm[6])];
+      if (!this.started) { p.x = mm[0]; p.y = mm[1]; this.started = true; }
+      const i = this.pending.findIndex(e => e.seq === m.a);
+      if (i >= 0) {
+        const err = Math.hypot(this.pending[i].x - mm[0], this.pending[i].y - mm[1]);
+        st.predN++; st.predSum += err; st.predMax = Math.max(st.predMax, err);
+        if (err > 1) st.predBig++;
+        if (err > 10) st.predHuge = (st.predHuge || 0) + 1;
+        if (err > 1 && Net_DEBUG) Net_DEBUG(err, this.pending[i], mm, this);
+      }
+      this.pending = this.pending.filter(e => e.seq > m.a);
+      const ox = p.x, oy = p.y;
+      p.x = mm[0]; p.y = mm[1]; p.drop = mm[9]; p.slots = slots; p.cur = mm[4];
+      for (const e of this.pending) {
+        p.drop = Math.max(0, p.drop - Sim.DT);
+        Sim.moveStep(this.map, p, e.mx, e.my);
+        e.x = p.x; e.y = p.y;
+      }
+      this.offX += ox - p.x; this.offY += oy - p.y;
+      if (Math.hypot(this.offX, this.offY) > 120) { this.offX = 0; this.offY = 0; } // teleport: snap
+
+      const me = this.view.players[this.id];
+      me.hp = mm[2]; me.shield = mm[3]; me.cur = mm[4]; me.slots = slots;
+      me.reloadT = mm[7]; me.fireCd = mm[8]; me.drop = mm[9]; me.kills = mm[10]; me.dmg = mm[11];
+      me.alive = mm[12] === 1; me.place = mm[13]; me.deathT = mm[14]; me.killer = mm[16];
+      if (!me.alive) { me.angle = mm[15]; }
+
+      // events: about me -> now, everything else -> when render time reaches them
+      for (const e of m.e) {
+        if (e.id === this.id || e.by === this.id || e.t === 'over') this.view.events.push(e);
+        else this.evq.push(e);
+      }
+      this.view.aliveCount = m.n; this.view.over = m.o === 1; this.view.winner = m.w;
+      this.focus = m.f;
+      this.snaps.push(m);
+      if (this.snaps.length > 40) this.snaps.shift();
+      this.latest = m;
+    }
+
+    /** Build the view for this render frame. Returns view (with .events to handle). */
+    frame(nowMs, dt) {
+      const v = this.view;
+      if (!this.latest) return v;
+      const newest = this.latest.k;
+      let rt = nowMs * 0.06 + this.offset - INTERP_TICKS;
+      rt = Math.min(rt, newest);
+      rt = Math.max(rt, this.snaps[0].k);
+      // find bracketing snapshots
+      let a = this.snaps[0], b = null;
+      for (let i = 0; i < this.snaps.length; i++) {
+        if (this.snaps[i].k <= rt) { a = this.snaps[i]; b = this.snaps[i + 1] || null; }
+      }
+      const t = b ? (rt - a.k) / (b.k - a.k) : 0;
+      v.tick = rt; v.time = rt / 60;
+      // zone
+      const za = a.z, zb = b ? b.z : a.z, z = v.zone;
+      z.x = lerp(za[0], zb[0], t); z.y = lerp(za[1], zb[1], t); z.r = lerp(za[2], zb[2], t);
+      z.nx = za[3]; z.ny = za[4]; z.nr = za[5]; z.stage = STAGES[za[6]]; z.tEnd = za[7]; z.phase = za[8];
+      // other players
+      for (const p of v.players) if (p.id !== this.id) p.culled = true;
+      const bmap = new Map();
+      if (b) for (const q of b.p) bmap.set(q[0], q);
+      for (const qa of a.p) {
+        const p = v.players[qa[0]];
+        const qb = bmap.get(qa[0]) || qa;
+        p.culled = false; p.alive = true;
+        p.x = lerp(qa[1], qb[1], t); p.y = lerp(qa[2], qb[2], t); p.px = p.x; p.py = p.y;
+        p.angle = lerpAngle(qa[3], qb[3], t);
+        p.hp = qa[4]; p.shield = qa[5];
+        p.hidden = !!(qa[6] & 1); p.moving = !!(qa[6] & 2); p.fireCd = qa[6] & 4 ? 0.4 : 0;
+        p.slots[0] = qa[7] ? { type: WTYPES[qa[7]], mag: 1, ammo: 0 } : null; p.cur = 0;
+        p.drop = lerp(qa[8], qb[8], t); p.kills = qa[9];
+      }
+      // own player: predicted position plus decaying correction offset
+      const me = v.players[this.id];
+      me.culled = false;
+      const decay = Math.pow(0.0005, dt || 0.016); // ~halves every 90 ms
+      this.offX *= decay; this.offY *= decay;
+      if (me.alive) {
+        me.x = this.pred.x + this.offX; me.y = this.pred.y + this.offY; me.px = me.x; me.py = me.y;
+        me.angle = this.aim; me.moving = this.pred.moving;
+      }
+      // projectiles: straight-line motion from snapshot a
+      const dtT = (rt - a.k) / 60;
+      v.projectiles = [];
+      for (const q of a.b) {
+        const sp = Math.hypot(q[4], q[5]), travel = q[6] + sp * dtT;
+        if (travel > q[7]) continue;
+        v.projectiles.push({ id: q[0], type: WTYPES[q[1]], x: q[2] + q[4] * dtT, y: q[3] + q[5] * dtT, vx: q[4], vy: q[5], travel, range: q[7] });
+      }
+      v.drops = a.d.map(d => ({ id: d[0], x: d[1], y: d[2], landT: d[3] }));
+      // release events that are due
+      const keep = [];
+      for (const e of this.evq) { if (e.k <= rt) v.events.push(e); else keep.push(e); }
+      this.evq = keep;
+      return v;
+    }
+
+    takeEvents() { const e = this.view.events; this.view.events = []; return e; }
+  }
+
+  return { setDebug: (f) => { Net_DEBUG = f; }, SNAP_EVERY, INTEREST_R, INTERP_TICKS, WTYPES, packInput, unpackInput, encodeStart, SnapshotEncoder, NetClient };
 });
 
 </script>
@@ -1490,6 +1840,7 @@
 (function () {
   'use strict';
   const Sim = window.Sim;
+  const Net = window.Net;
   const W_ = Sim.WEAPONS;
   const TAU = Math.PI * 2;
 
@@ -1513,7 +1864,7 @@
     get() { try { return JSON.parse(localStorage.getItem('driftfall') || '{}'); } catch (e) { return {}; } },
     set(v) { try { localStorage.setItem('driftfall', JSON.stringify(v)); } catch (e) { /* private mode */ } },
   };
-  const profile = Object.assign({ games: 0, wins: 0, kills: 0, best: 0, mute: false }, store.get());
+  const profile = Object.assign({ games: 0, wins: 0, kills: 0, best: 0, mute: false, name: '' }, store.get());
 
   // -------------------------------------------------------------------- sound
   // Tiny synthesized sound effects: no audio files.
@@ -1588,6 +1939,7 @@
     shake: 0, hurtFlash: 0, hitMark: 0,
     spectate: -1, deathInfo: null, overShown: false, lastAim: 0,
     startTime: 0,
+    online: false, net: null, lobby: null, localFireCd: 0, ping: 0,
   };
   const minimap = { canvas: null, seed: -1 };
 
@@ -1614,7 +1966,7 @@
       if (k === 'q' || k === 'tab') { e.preventDefault(); const p = me(); if (p) ctl.slot = 1 - p.cur; }
     }
     if (k === ' ' || k.startsWith('arrow')) e.preventDefault();
-    if (k === 'enter' && app.mode === 'picker') startMatch();
+    if (k === 'enter' && app.mode === 'picker' && document.activeElement && document.activeElement.tagName !== 'INPUT') startMatch();
   });
   window.addEventListener('keyup', (e) => { keys[e.key.toLowerCase()] = false; });
   window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; mouse.down = false; });
@@ -1628,7 +1980,7 @@
     touchMode = e.pointerType !== 'mouse';
     Snd.init();
     const x = e.clientX, y = e.clientY;
-    if (app.mode === 'picker') { pickLanding(x, y); return; }
+    if (app.mode === 'picker' || app.mode === 'lobby') { pickLanding(x, y); return; }
     for (const b of hudButtons) {
       if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) { b.action(); return; }
     }
@@ -1710,7 +2062,7 @@
     const range = w && Sim.hasAmmo(w) ? W_[w.type].range : 80;
     let best = null, bestD = 0.32;
     for (const q of s.players) {
-      if (q === p || !q.alive || q.drop > 0) continue;
+      if (q === p || !q.alive || q.culled || q.drop > 0) continue;
       const d = Math.hypot(q.x - p.x, q.y - p.y);
       if (d > range || (q.hidden && d > Sim.BUSH_REVEAL_DIST)) continue;
       let diff = Math.atan2(q.y - p.y, q.x - p.x) - a;
@@ -1732,16 +2084,86 @@
     muteBtn.classList.add('hidden');
     const st = profile.games ? `Games ${profile.games} · Wins ${profile.wins} · Kills ${profile.kills}` +
       (profile.best ? ` · Best #${profile.best}` : '') : '';
+    const online = conn.ready;
     html(`
       <div class="bar"><div class="title">DRIFTFALL</div>
         <div class="sub" id="pickhint">${app.land ? 'Landing spot set. Ready?' : 'Tap the map to choose where you land'}</div></div>
       <div class="bar bottom">
+        ${online ? `<input class="name" id="name" maxlength="16" placeholder="Your name" value="${esc(profile.name)}">
+        <button id="online">Play online</button>` : ''}
         <button class="alt" id="newmap">New map</button>
-        <button id="drop">${app.land ? 'Drop!' : 'Drop anywhere'}</button>
+        <button ${online ? 'class="alt"' : ''} id="drop">${online ? 'Practice vs bots' : app.land ? 'Drop!' : 'Drop anywhere'}</button>
         <div class="stats">${st}</div>
       </div>`);
     document.getElementById('newmap').onclick = () => { app.mapSeed = randSeed(); app.land = null; showPicker(); };
     document.getElementById('drop').onclick = () => startMatch();
+    if (online) document.getElementById('online').onclick = () => joinOnline();
+  }
+
+  // ------------------------------------------------------------------ online
+  // Available when the page is served by the Driftfall server (not from a file).
+  const conn = { ws: null, ready: false, pingT: 0 };
+  function connect() {
+    if (!/^https?:$/.test(location.protocol) || !Net) return;
+    let ws;
+    try { ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws'); } catch (e) { return; }
+    conn.ws = ws;
+    ws.onmessage = (ev) => {
+      let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+      onServer(m);
+    };
+    ws.onclose = () => {
+      const was = conn.ready;
+      conn.ready = false; conn.ws = null;
+      if (app.online && (app.mode === 'play' || app.mode === 'lobby')) { app.online = false; app.net = null; showPicker(); banner('Connection lost', 3, '#ff8787'); }
+      else if (was && app.mode === 'picker') showPicker();
+      setTimeout(connect, 3000);
+    };
+    ws.onerror = () => {};
+  }
+  function netSend(m) { if (conn.ws && conn.ws.readyState === 1) conn.ws.send(JSON.stringify(m)); }
+
+  function onServer(m) {
+    switch (m.t) {
+      case 'hi':
+        conn.ready = true;
+        if (app.mode === 'picker') showPicker();
+        break;
+      case 'pong': app.ping = performance.now() - m.c; break;
+      case 'lobby': {
+        if (app.mode !== 'lobby') return;
+        if (!app.lobby || app.lobby.mapSeed !== m.mapSeed) { app.map = Sim.getMap(m.mapSeed); app.land = null; }
+        app.lobby = m;
+        const el = document.getElementById('lobbyinfo');
+        if (el) el.textContent = `${m.count} / ${m.max} players · starting in ${Math.ceil(m.startsIn)}s · bots fill empty spots`;
+        break;
+      }
+      case 'start': startOnline(m); break;
+      case 's': if (app.net) app.net.onSnapshot(m, performance.now()); break;
+    }
+  }
+
+  function joinOnline() {
+    const n = document.getElementById('name');
+    profile.name = n ? n.value.trim().slice(0, 16) : profile.name;
+    store.set(profile);
+    Snd.init();
+    app.mode = 'lobby'; app.lobby = null; app.land = null; app.s = null; app.online = true; app.net = null;
+    muteBtn.classList.add('hidden');
+    netSend({ t: 'join', name: profile.name || 'Player' });
+    html(`
+      <div class="bar"><div class="title">DRIFTFALL</div>
+        <div class="sub" id="pickhint">Online lobby. Tap the map to choose where you land</div>
+        <div class="sub" id="lobbyinfo" style="width:100%">Joining…</div></div>
+      <div class="bar bottom"><button class="alt" id="leave">Leave</button></div>`);
+    document.getElementById('leave').onclick = () => { netSend({ t: 'leave' }); app.online = false; showPicker(); };
+  }
+
+  function startOnline(m) {
+    app.net = new Net.NetClient(m, performance.now());
+    app.online = true;
+    app.s = app.net.view; app.me = m.id; app.map = app.net.map;
+    resetMatchUi(app.s.players[m.id]);
   }
 
   function pickerView() {
@@ -1756,8 +2178,9 @@
     const wx = (x - v.ox) / v.zoom, wy = (y - v.oy) / v.zoom;
     if (wx < 0 || wy < 0 || wx > Sim.MAP_SIZE || wy > Sim.MAP_SIZE) return;
     app.land = Sim.nearestWalkable(app.map, wx, wy);
+    if (app.mode === 'lobby') netSend({ t: 'land', x: app.land.x, y: app.land.y });
     const h = document.getElementById('pickhint'); if (h) h.textContent = 'Landing spot set. Ready?';
-    const d = document.getElementById('drop'); if (d) d.textContent = 'Drop!';
+    const d = document.getElementById('drop'); if (d && !conn.ready) d.textContent = 'Drop!';
     Snd.play('pickup', 0.6);
   }
 
@@ -1769,8 +2192,12 @@
       land = Sim.nearestWalkable(app.map, t.x + (Math.random() - 0.5) * t.r, t.y + (Math.random() - 0.5) * t.r);
     }
     app.s = Sim.createMatch({ seed: randSeed(), mapSeed: app.mapSeed, humans: [{ id: 0, name: 'You', x: land.x, y: land.y }] });
-    app.me = 0;
-    app.mode = 'play'; app.acc = 0; app.ff = false;
+    app.me = 0; app.online = false; app.net = null;
+    resetMatchUi(land);
+  }
+
+  function resetMatchUi(land) {
+    app.mode = 'play'; app.acc = 0; app.ff = false; app.localFireCd = 0;
     app.feed = []; app.banners = []; app.fx = []; app.nums = []; app.toasts = [];
     app.shake = 0; app.hurtFlash = 0; app.spectate = -1; app.deathInfo = null; app.overShown = false;
     app.cam.x = land.x; app.cam.y = land.y; app.look.x = 0; app.look.y = 0;
@@ -1806,9 +2233,9 @@
       <div class="line" id="deadstatus">${winner ? `Winner: <b>${esc(winner.name)}</b> with ${winner.kills} kills` : `${s.aliveCount} players left`}</div>
       <div class="btns" style="margin-top:14px">
         <button id="again">Play again</button>
-        ${s.over ? '' : `<button class="alt" id="skip">${app.ff ? 'Skipping…' : 'Skip ahead ⏩'}</button>`}
+        ${s.over || app.online ? '' : `<button class="alt" id="skip">${app.ff ? 'Skipping…' : 'Skip ahead ⏩'}</button>`}
       </div></div>`);
-    document.getElementById('again').onclick = () => showPicker();
+    document.getElementById('again').onclick = () => (app.online && conn.ready ? joinOnline() : showPicker());
     const sk = document.getElementById('skip');
     if (sk) sk.onclick = () => { app.ff = true; sk.textContent = 'Skipping…'; };
   }
@@ -1828,7 +2255,7 @@
       <div class="row"><div><b>${p.kills}</b><span>Kills</span></div><div><b>${Math.round(p.dmg)}</b><span>Damage</span></div>
         <div><b>${fmtTime(app.s.time)}</b><span>Time</span></div></div>
       <div class="btns"><button id="again">Play again</button></div></div>`);
-    document.getElementById('again').onclick = () => showPicker();
+    document.getElementById('again').onclick = () => (app.online && conn.ready ? joinOnline() : showPicker());
   }
 
   function recordGame(place, kills) {
@@ -1853,6 +2280,7 @@
   }
 
   function update(dt) {
+    if (app.online) { updateOnline(dt); return; }
     const s = app.s;
     if (app.ff && !s.over) {
       const t0 = performance.now();
@@ -1877,6 +2305,41 @@
     }
   }
 
+  function updateOnline(dt) {
+    const net = app.net, now = performance.now();
+    app.acc += dt;
+    let n = 0;
+    while (app.acc >= Sim.DT && n < 8) {
+      if (app.mode === 'play') {
+        const inp = buildInput();
+        conn.ws && conn.ws.readyState === 1 && conn.ws.send(JSON.stringify(net.localInput(inp)));
+        localShotFeedback(inp);
+      }
+      app.acc -= Sim.DT; n++;
+    }
+    if (n === 8) app.acc = 0;
+    net.frame(now, dt);
+    if (app.mode === 'dead' && net.focus >= 0) app.spectate = net.focus;
+    handleEvents(net.takeEvents(), false);
+    if (now - conn.pingT > 2000) { conn.pingT = now; netSend({ t: 'ping', c: now }); }
+    const s = app.s;
+    if (app.mode === 'dead' && s.over && !app.overShown) { app.overShown = true; renderDeathPanel(); }
+  }
+
+  // Online: play your own gunshot at once instead of waiting a round trip.
+  function localShotFeedback(inp) {
+    app.localFireCd = Math.max(0, app.localFireCd - Sim.DT);
+    const p = me();
+    if (!inp.fire || app.localFireCd > 0 || !p.alive || p.drop > 0 || p.reloadT > 0) return;
+    const w = Sim.curWeapon(p);
+    if (w && w.mag > 0) {
+      app.localFireCd = W_[w.type].rate;
+      app.fx.push({ k: 'flash', id: p.id, t: 0, life: 0.06 });
+      Snd.play(w.type, 1);
+      if (w.type === 'shotgun' || w.type === 'sniper' || w.type === 'rocket') app.shake = Math.max(app.shake, 4);
+    }
+  }
+
   function hearVol(x, y) {
     const d = Math.hypot(x - app.cam.x, y - app.cam.y);
     return Math.max(0, 1 - d / 950);
@@ -1887,7 +2350,7 @@
     for (const e of events) {
       switch (e.t) {
         case 'shot': {
-          if (quiet) break;
+          if (quiet || (app.online && e.id === app.me)) break;
           const p = s.players[e.id];
           app.fx.push({ k: 'flash', id: e.id, t: 0, life: 0.06 });
           Snd.play(e.w, hearVol(p.x, p.y) * (e.id === app.me ? 1 : 0.7));
@@ -1968,15 +2431,15 @@
 
   function render(dt) {
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
-    if (app.mode === 'picker') { renderPicker(); return; }
+    if (app.mode === 'picker' || app.mode === 'lobby') { renderPicker(); return; }
     const s = app.s;
-    const alpha = app.ff ? 1 : Math.min(1, app.acc / Sim.DT);
+    const alpha = app.ff || app.online ? 1 : Math.min(1, app.acc / Sim.DT);
     // camera target
     let focus = me();
     if (app.mode === 'dead') {
       let t = app.spectate >= 0 ? s.players[app.spectate] : null;
-      if (!t || !t.alive) {
-        t = s.players.filter(q => q.alive).sort((a, b) => b.kills - a.kills)[0] || null;
+      if (!t || !t.alive || t.culled) {
+        t = s.players.filter(q => q.alive && !q.culled).sort((a, b) => b.kills - a.kills)[0] || null;
         app.spectate = t ? t.id : -1;
       }
       if (t) focus = t;
@@ -2198,7 +2661,7 @@
   function drawPlayers(s, v, alpha) {
     const mine = me();
     for (const p of s.players) {
-      if (!p.alive) continue;
+      if (!p.alive || p.culled) continue;
       const x = lerp(p.px ?? p.x, p.x, alpha), y = lerp(p.py ?? p.y, p.y, alpha);
       if (!inView(v, x, y, 120)) continue;
       const isMe = p.id === app.me;
@@ -2389,6 +2852,7 @@
     hudText(zt, cx, safeTop + ph + 16 * u, 14 * u, z.stage === 'wait' ? '#e5dbff' : '#d0a6ff');
     if (inSquall) hudText('You are in the squall! Follow the arrow', cx, safeTop + ph + 40 * u, 15 * u, '#ffb3ff');
 
+    if (app.online) hudText(`ping ${Math.round(app.ping)} ms`, W - 12, Math.min(150 * u, Math.min(W, H) * 0.3) + 30, 11 * u, 'rgba(255,255,255,0.75)', 'right', 700);
     // minimap (top-right)
     drawMinimap(s, focus, u);
     // kill feed (top-left)
@@ -2611,10 +3075,11 @@
 
   // -------------------------------------------------------------------- boot
   showPicker();
+  connect();
   requestAnimationFrame(frame);
 
   // debug/testing hook (used by the headless smoke test)
-  window.__driftfall = { app, startMatch, showPicker, pickLanding };
+  window.__driftfall = { app, startMatch, showPicker, pickLanding, joinOnline, conn };
 })();
 
 </script>

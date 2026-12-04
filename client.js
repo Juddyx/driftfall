@@ -6,6 +6,7 @@
 (function () {
   'use strict';
   const Sim = window.Sim;
+  const Net = window.Net;
   const W_ = Sim.WEAPONS;
   const TAU = Math.PI * 2;
 
@@ -29,7 +30,7 @@
     get() { try { return JSON.parse(localStorage.getItem('driftfall') || '{}'); } catch (e) { return {}; } },
     set(v) { try { localStorage.setItem('driftfall', JSON.stringify(v)); } catch (e) { /* private mode */ } },
   };
-  const profile = Object.assign({ games: 0, wins: 0, kills: 0, best: 0, mute: false }, store.get());
+  const profile = Object.assign({ games: 0, wins: 0, kills: 0, best: 0, mute: false, name: '' }, store.get());
 
   // -------------------------------------------------------------------- sound
   // Tiny synthesized sound effects: no audio files.
@@ -104,6 +105,7 @@
     shake: 0, hurtFlash: 0, hitMark: 0,
     spectate: -1, deathInfo: null, overShown: false, lastAim: 0,
     startTime: 0,
+    online: false, net: null, lobby: null, localFireCd: 0, ping: 0,
   };
   const minimap = { canvas: null, seed: -1 };
 
@@ -130,7 +132,7 @@
       if (k === 'q' || k === 'tab') { e.preventDefault(); const p = me(); if (p) ctl.slot = 1 - p.cur; }
     }
     if (k === ' ' || k.startsWith('arrow')) e.preventDefault();
-    if (k === 'enter' && app.mode === 'picker') startMatch();
+    if (k === 'enter' && app.mode === 'picker' && document.activeElement && document.activeElement.tagName !== 'INPUT') startMatch();
   });
   window.addEventListener('keyup', (e) => { keys[e.key.toLowerCase()] = false; });
   window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; mouse.down = false; });
@@ -144,7 +146,7 @@
     touchMode = e.pointerType !== 'mouse';
     Snd.init();
     const x = e.clientX, y = e.clientY;
-    if (app.mode === 'picker') { pickLanding(x, y); return; }
+    if (app.mode === 'picker' || app.mode === 'lobby') { pickLanding(x, y); return; }
     for (const b of hudButtons) {
       if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) { b.action(); return; }
     }
@@ -226,7 +228,7 @@
     const range = w && Sim.hasAmmo(w) ? W_[w.type].range : 80;
     let best = null, bestD = 0.32;
     for (const q of s.players) {
-      if (q === p || !q.alive || q.drop > 0) continue;
+      if (q === p || !q.alive || q.culled || q.drop > 0) continue;
       const d = Math.hypot(q.x - p.x, q.y - p.y);
       if (d > range || (q.hidden && d > Sim.BUSH_REVEAL_DIST)) continue;
       let diff = Math.atan2(q.y - p.y, q.x - p.x) - a;
@@ -248,16 +250,86 @@
     muteBtn.classList.add('hidden');
     const st = profile.games ? `Games ${profile.games} · Wins ${profile.wins} · Kills ${profile.kills}` +
       (profile.best ? ` · Best #${profile.best}` : '') : '';
+    const online = conn.ready;
     html(`
       <div class="bar"><div class="title">DRIFTFALL</div>
         <div class="sub" id="pickhint">${app.land ? 'Landing spot set. Ready?' : 'Tap the map to choose where you land'}</div></div>
       <div class="bar bottom">
+        ${online ? `<input class="name" id="name" maxlength="16" placeholder="Your name" value="${esc(profile.name)}">
+        <button id="online">Play online</button>` : ''}
         <button class="alt" id="newmap">New map</button>
-        <button id="drop">${app.land ? 'Drop!' : 'Drop anywhere'}</button>
+        <button ${online ? 'class="alt"' : ''} id="drop">${online ? 'Practice vs bots' : app.land ? 'Drop!' : 'Drop anywhere'}</button>
         <div class="stats">${st}</div>
       </div>`);
     document.getElementById('newmap').onclick = () => { app.mapSeed = randSeed(); app.land = null; showPicker(); };
     document.getElementById('drop').onclick = () => startMatch();
+    if (online) document.getElementById('online').onclick = () => joinOnline();
+  }
+
+  // ------------------------------------------------------------------ online
+  // Available when the page is served by the Driftfall server (not from a file).
+  const conn = { ws: null, ready: false, pingT: 0 };
+  function connect() {
+    if (!/^https?:$/.test(location.protocol) || !Net) return;
+    let ws;
+    try { ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws'); } catch (e) { return; }
+    conn.ws = ws;
+    ws.onmessage = (ev) => {
+      let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+      onServer(m);
+    };
+    ws.onclose = () => {
+      const was = conn.ready;
+      conn.ready = false; conn.ws = null;
+      if (app.online && (app.mode === 'play' || app.mode === 'lobby')) { app.online = false; app.net = null; showPicker(); banner('Connection lost', 3, '#ff8787'); }
+      else if (was && app.mode === 'picker') showPicker();
+      setTimeout(connect, 3000);
+    };
+    ws.onerror = () => {};
+  }
+  function netSend(m) { if (conn.ws && conn.ws.readyState === 1) conn.ws.send(JSON.stringify(m)); }
+
+  function onServer(m) {
+    switch (m.t) {
+      case 'hi':
+        conn.ready = true;
+        if (app.mode === 'picker') showPicker();
+        break;
+      case 'pong': app.ping = performance.now() - m.c; break;
+      case 'lobby': {
+        if (app.mode !== 'lobby') return;
+        if (!app.lobby || app.lobby.mapSeed !== m.mapSeed) { app.map = Sim.getMap(m.mapSeed); app.land = null; }
+        app.lobby = m;
+        const el = document.getElementById('lobbyinfo');
+        if (el) el.textContent = `${m.count} / ${m.max} players · starting in ${Math.ceil(m.startsIn)}s · bots fill empty spots`;
+        break;
+      }
+      case 'start': startOnline(m); break;
+      case 's': if (app.net) app.net.onSnapshot(m, performance.now()); break;
+    }
+  }
+
+  function joinOnline() {
+    const n = document.getElementById('name');
+    profile.name = n ? n.value.trim().slice(0, 16) : profile.name;
+    store.set(profile);
+    Snd.init();
+    app.mode = 'lobby'; app.lobby = null; app.land = null; app.s = null; app.online = true; app.net = null;
+    muteBtn.classList.add('hidden');
+    netSend({ t: 'join', name: profile.name || 'Player' });
+    html(`
+      <div class="bar"><div class="title">DRIFTFALL</div>
+        <div class="sub" id="pickhint">Online lobby. Tap the map to choose where you land</div>
+        <div class="sub" id="lobbyinfo" style="width:100%">Joining…</div></div>
+      <div class="bar bottom"><button class="alt" id="leave">Leave</button></div>`);
+    document.getElementById('leave').onclick = () => { netSend({ t: 'leave' }); app.online = false; showPicker(); };
+  }
+
+  function startOnline(m) {
+    app.net = new Net.NetClient(m, performance.now());
+    app.online = true;
+    app.s = app.net.view; app.me = m.id; app.map = app.net.map;
+    resetMatchUi(app.s.players[m.id]);
   }
 
   function pickerView() {
@@ -272,8 +344,9 @@
     const wx = (x - v.ox) / v.zoom, wy = (y - v.oy) / v.zoom;
     if (wx < 0 || wy < 0 || wx > Sim.MAP_SIZE || wy > Sim.MAP_SIZE) return;
     app.land = Sim.nearestWalkable(app.map, wx, wy);
+    if (app.mode === 'lobby') netSend({ t: 'land', x: app.land.x, y: app.land.y });
     const h = document.getElementById('pickhint'); if (h) h.textContent = 'Landing spot set. Ready?';
-    const d = document.getElementById('drop'); if (d) d.textContent = 'Drop!';
+    const d = document.getElementById('drop'); if (d && !conn.ready) d.textContent = 'Drop!';
     Snd.play('pickup', 0.6);
   }
 
@@ -285,8 +358,12 @@
       land = Sim.nearestWalkable(app.map, t.x + (Math.random() - 0.5) * t.r, t.y + (Math.random() - 0.5) * t.r);
     }
     app.s = Sim.createMatch({ seed: randSeed(), mapSeed: app.mapSeed, humans: [{ id: 0, name: 'You', x: land.x, y: land.y }] });
-    app.me = 0;
-    app.mode = 'play'; app.acc = 0; app.ff = false;
+    app.me = 0; app.online = false; app.net = null;
+    resetMatchUi(land);
+  }
+
+  function resetMatchUi(land) {
+    app.mode = 'play'; app.acc = 0; app.ff = false; app.localFireCd = 0;
     app.feed = []; app.banners = []; app.fx = []; app.nums = []; app.toasts = [];
     app.shake = 0; app.hurtFlash = 0; app.spectate = -1; app.deathInfo = null; app.overShown = false;
     app.cam.x = land.x; app.cam.y = land.y; app.look.x = 0; app.look.y = 0;
@@ -322,9 +399,9 @@
       <div class="line" id="deadstatus">${winner ? `Winner: <b>${esc(winner.name)}</b> with ${winner.kills} kills` : `${s.aliveCount} players left`}</div>
       <div class="btns" style="margin-top:14px">
         <button id="again">Play again</button>
-        ${s.over ? '' : `<button class="alt" id="skip">${app.ff ? 'Skipping…' : 'Skip ahead ⏩'}</button>`}
+        ${s.over || app.online ? '' : `<button class="alt" id="skip">${app.ff ? 'Skipping…' : 'Skip ahead ⏩'}</button>`}
       </div></div>`);
-    document.getElementById('again').onclick = () => showPicker();
+    document.getElementById('again').onclick = () => (app.online && conn.ready ? joinOnline() : showPicker());
     const sk = document.getElementById('skip');
     if (sk) sk.onclick = () => { app.ff = true; sk.textContent = 'Skipping…'; };
   }
@@ -344,7 +421,7 @@
       <div class="row"><div><b>${p.kills}</b><span>Kills</span></div><div><b>${Math.round(p.dmg)}</b><span>Damage</span></div>
         <div><b>${fmtTime(app.s.time)}</b><span>Time</span></div></div>
       <div class="btns"><button id="again">Play again</button></div></div>`);
-    document.getElementById('again').onclick = () => showPicker();
+    document.getElementById('again').onclick = () => (app.online && conn.ready ? joinOnline() : showPicker());
   }
 
   function recordGame(place, kills) {
@@ -369,6 +446,7 @@
   }
 
   function update(dt) {
+    if (app.online) { updateOnline(dt); return; }
     const s = app.s;
     if (app.ff && !s.over) {
       const t0 = performance.now();
@@ -393,6 +471,41 @@
     }
   }
 
+  function updateOnline(dt) {
+    const net = app.net, now = performance.now();
+    app.acc += dt;
+    let n = 0;
+    while (app.acc >= Sim.DT && n < 8) {
+      if (app.mode === 'play') {
+        const inp = buildInput();
+        conn.ws && conn.ws.readyState === 1 && conn.ws.send(JSON.stringify(net.localInput(inp)));
+        localShotFeedback(inp);
+      }
+      app.acc -= Sim.DT; n++;
+    }
+    if (n === 8) app.acc = 0;
+    net.frame(now, dt);
+    if (app.mode === 'dead' && net.focus >= 0) app.spectate = net.focus;
+    handleEvents(net.takeEvents(), false);
+    if (now - conn.pingT > 2000) { conn.pingT = now; netSend({ t: 'ping', c: now }); }
+    const s = app.s;
+    if (app.mode === 'dead' && s.over && !app.overShown) { app.overShown = true; renderDeathPanel(); }
+  }
+
+  // Online: play your own gunshot at once instead of waiting a round trip.
+  function localShotFeedback(inp) {
+    app.localFireCd = Math.max(0, app.localFireCd - Sim.DT);
+    const p = me();
+    if (!inp.fire || app.localFireCd > 0 || !p.alive || p.drop > 0 || p.reloadT > 0) return;
+    const w = Sim.curWeapon(p);
+    if (w && w.mag > 0) {
+      app.localFireCd = W_[w.type].rate;
+      app.fx.push({ k: 'flash', id: p.id, t: 0, life: 0.06 });
+      Snd.play(w.type, 1);
+      if (w.type === 'shotgun' || w.type === 'sniper' || w.type === 'rocket') app.shake = Math.max(app.shake, 4);
+    }
+  }
+
   function hearVol(x, y) {
     const d = Math.hypot(x - app.cam.x, y - app.cam.y);
     return Math.max(0, 1 - d / 950);
@@ -403,7 +516,7 @@
     for (const e of events) {
       switch (e.t) {
         case 'shot': {
-          if (quiet) break;
+          if (quiet || (app.online && e.id === app.me)) break;
           const p = s.players[e.id];
           app.fx.push({ k: 'flash', id: e.id, t: 0, life: 0.06 });
           Snd.play(e.w, hearVol(p.x, p.y) * (e.id === app.me ? 1 : 0.7));
@@ -484,15 +597,15 @@
 
   function render(dt) {
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
-    if (app.mode === 'picker') { renderPicker(); return; }
+    if (app.mode === 'picker' || app.mode === 'lobby') { renderPicker(); return; }
     const s = app.s;
-    const alpha = app.ff ? 1 : Math.min(1, app.acc / Sim.DT);
+    const alpha = app.ff || app.online ? 1 : Math.min(1, app.acc / Sim.DT);
     // camera target
     let focus = me();
     if (app.mode === 'dead') {
       let t = app.spectate >= 0 ? s.players[app.spectate] : null;
-      if (!t || !t.alive) {
-        t = s.players.filter(q => q.alive).sort((a, b) => b.kills - a.kills)[0] || null;
+      if (!t || !t.alive || t.culled) {
+        t = s.players.filter(q => q.alive && !q.culled).sort((a, b) => b.kills - a.kills)[0] || null;
         app.spectate = t ? t.id : -1;
       }
       if (t) focus = t;
@@ -714,7 +827,7 @@
   function drawPlayers(s, v, alpha) {
     const mine = me();
     for (const p of s.players) {
-      if (!p.alive) continue;
+      if (!p.alive || p.culled) continue;
       const x = lerp(p.px ?? p.x, p.x, alpha), y = lerp(p.py ?? p.y, p.y, alpha);
       if (!inView(v, x, y, 120)) continue;
       const isMe = p.id === app.me;
@@ -905,6 +1018,7 @@
     hudText(zt, cx, safeTop + ph + 16 * u, 14 * u, z.stage === 'wait' ? '#e5dbff' : '#d0a6ff');
     if (inSquall) hudText('You are in the squall! Follow the arrow', cx, safeTop + ph + 40 * u, 15 * u, '#ffb3ff');
 
+    if (app.online) hudText(`ping ${Math.round(app.ping)} ms`, W - 12, Math.min(150 * u, Math.min(W, H) * 0.3) + 30, 11 * u, 'rgba(255,255,255,0.75)', 'right', 700);
     // minimap (top-right)
     drawMinimap(s, focus, u);
     // kill feed (top-left)
@@ -1127,8 +1241,9 @@
 
   // -------------------------------------------------------------------- boot
   showPicker();
+  connect();
   requestAnimationFrame(frame);
 
   // debug/testing hook (used by the headless smoke test)
-  window.__driftfall = { app, startMatch, showPicker, pickLanding };
+  window.__driftfall = { app, startMatch, showPicker, pickLanding, joinOnline, conn };
 })();

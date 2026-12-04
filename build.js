@@ -6,7 +6,7 @@ const path = require('path');
 
 const root = __dirname;
 let html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
-for (const file of ['sim.js', 'client.js']) {
+for (const file of ['sim.js', 'netcode.js', 'client.js']) {
   const tag = `<script src="${file}"></script>`;
   if (!html.includes(tag)) throw new Error(`index.html is missing ${tag}`);
   // escape "</script" inside the code so it can't close the inline tag early

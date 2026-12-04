@@ -37,6 +37,9 @@
   .panel .btns { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
   .win { color: #ffe066; }
   .hidden { display: none !important; }
+  input.name { font: inherit; font-size: 16px; padding: 11px 14px; border-radius: 12px; border: 2px solid rgba(255,255,255,.25);
+    background: rgba(10,24,38,.7); color: #fff; width: 150px; min-height: 48px; box-sizing: border-box; }
+  input.name:focus { outline: none; border-color: #ffe066; }
   #mute { position: fixed; left: 8px; bottom: max(8px, env(safe-area-inset-bottom)); min-height: 0; padding: 6px 10px; font-size: 13px;
     border-radius: 10px; background: rgba(255,255,255,.18); color: #fff; box-shadow: none; pointer-events: auto; }
 </style>
@@ -46,6 +49,7 @@
 <div id="ui"></div>
 <button id="mute" class="hidden" aria-label="Toggle sound">Sound: on</button>
 <script src="sim.js"></script>
+<script src="netcode.js"></script>
 <script src="client.js"></script>
 </body>
 </html>

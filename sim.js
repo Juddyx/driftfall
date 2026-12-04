@@ -777,19 +777,7 @@
       p.drop = Math.max(0, p.drop - DT);
       if (p.drop === 0) s.events.push({ t: 'land', id: p.id });
     }
-    // movement
-    let mx = +inp.mx || 0, my = +inp.my || 0;
-    const len = Math.hypot(mx, my);
-    if (len > 1) { mx /= len; my /= len; }
-    const w = curWeapon(p);
-    const mul = (w ? WEAPONS[w.type].moveMul : 1) * (p.drop > 0 ? 0.55 : 1);
-    const ox = p.x, oy = p.y;
-    p.x += mx * SPEED * mul * DT;
-    p.y += my * SPEED * mul * DT;
-    resolveObstacles(s.map, p);
-    p.moving = len > 0.1;
-    p.moved = Math.hypot(p.x - ox, p.y - oy);
-    p.wantMove = Math.min(len, 1) * SPEED * mul * DT;
+    moveStep(s.map, p, +inp.mx || 0, +inp.my || 0);
     if (typeof inp.aim === 'number' && isFinite(inp.aim)) p.angle = inp.aim;
     if (p.drop > 0) return;
 
@@ -828,6 +816,22 @@
     if (inp.fire && p.fireCd <= 0) fire(s, p);
     const cw2 = curWeapon(p);
     if (cw2 && cw2.mag === 0 && cw2.ammo > 0 && p.reloadT <= 0) p.reloadT = WEAPONS[cw2.type].reload;
+  }
+
+  // Movement for one tick. Shared with client-side prediction, so it must only
+  // touch p.x, p.y, p.moving, p.moved, p.wantMove and read p.drop/p.slots/p.cur.
+  function moveStep(map, p, mx, my) {
+    const len = Math.hypot(mx, my);
+    if (len > 1) { mx /= len; my /= len; }
+    const w = p.slots[p.cur];
+    const mul = (w ? WEAPONS[w.type].moveMul : 1) * (p.drop > 0 ? 0.55 : 1);
+    const ox = p.x, oy = p.y;
+    p.x += mx * SPEED * mul * DT;
+    p.y += my * SPEED * mul * DT;
+    resolveObstacles(map, p);
+    p.moving = len > 0.1;
+    p.moved = Math.hypot(p.x - ox, p.y - oy);
+    p.wantMove = Math.min(len, 1) * SPEED * mul * DT;
   }
 
   function fire(s, p) {
@@ -1416,6 +1420,29 @@
     return inp;
   }
 
+  // A disconnected human is handed to a bot (deterministic: uses the match RNG).
+  function takeOverWithBot(s, id) {
+    const p = s.players[id];
+    if (!p || !p.human) return;
+    p.human = false;
+    p.bot = newBot(s, id);
+  }
+
+  // Compact fingerprint of the full match state (determinism / replay checks).
+  function hashState(s) {
+    let h = 2166136261;
+    const add = (v) => { h ^= Math.round(v * 1000) | 0; h = Math.imul(h, 16777619); };
+    add(s.tick); add(s.aliveCount); add(s.rng);
+    for (const p of s.players) {
+      add(p.x); add(p.y); add(p.hp); add(p.shield); add(p.kills); add(p.angle); add(p.alive ? 1 : 0);
+      for (const w of p.slots) if (w) { add(w.mag); add(w.ammo); }
+    }
+    for (const k of s.pickups) { add(k.id); add(k.x); add(k.y); }
+    for (const b of s.projectiles) { add(b.id); add(b.x); add(b.y); }
+    add(s.zone.x); add(s.zone.y); add(s.zone.r);
+    return (h >>> 0).toString(16).padStart(8, '0');
+  }
+
   // remember previous positions (used by bots to lead their aim)
   const _step = step;
   function stepWithHistory(s, inputs) {
@@ -1428,6 +1455,7 @@
     TUNING, TICK_RATE, DT, MAP_SIZE, PLAYER_R, PICKUP_R, MAX_HP, MAX_SHIELD, WEAPONS, GUN_TYPES, ZONE,
     BUSH_REVEAL_DIST, DROP_TIME, CELL, GRID_N,
     getMap, createMatch, step: stepWithHistory, nearestWalkable, isWalkable, hasLOS, findPath,
+    moveStep, takeOverWithBot, hashState, SPEED,
     curWeapon, hasAmmo, rngNext: rnd, dist,
   };
 });

@@ -1,11 +1,17 @@
 {
   "name": "driftfall",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Driftfall: a casual top-down 32-player battle royale (browser, canvas, no engine).",
   "scripts": {
     "test": "node test.js",
-    "build": "node build.js"
+    "build": "node build.js",
+    "start": "node build.js && node server/server.js",
+    "loadtest": "node server/loadtest.js",
+    "loadtest:quick": "node server/loadtest.js --clients 8 --matches 1 --speed 2"
   },
-  "license": "UNLICENSED"
+  "license": "UNLICENSED",
+  "dependencies": {
+    "ws": "8.23.1"
+  }
 }

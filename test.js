@@ -50,18 +50,10 @@ function runMatch(seed) {
     winnerKills: s.over ? s.players[s.winner].kills : 0,
     stats: s.stats, stuck,
     unstuckCount: s.players.reduce((a, p) => a + (p.bot ? p.bot.unstuckCount : 0), 0),
-    hash: stateHash(s),
+    hash: Sim.hashState(s),
   };
 }
 
-function stateHash(s) {
-  let h = 2166136261;
-  const add = (v) => { h ^= Math.round(v * 1000) | 0; h = Math.imul(h, 16777619); };
-  add(s.tick);
-  for (const p of s.players) { add(p.x); add(p.y); add(p.hp); add(p.shield); add(p.kills); }
-  add(s.pickups.length); add(s.projectiles.length);
-  return (h >>> 0).toString(16);
-}
 
 const t0 = Date.now();
 const results = [];
