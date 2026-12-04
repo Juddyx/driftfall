@@ -177,6 +177,27 @@ Knobs live in `Sim.TUNING` (bot behaviour) and `Sim.ZONE` (zone schedule).
   full 32-player match). A binary encoding and delta-compressed players would cut this a
   lot, and are worth doing before paying for hosting.
 
+## Load test result
+
+Full run: 32 clients, 20 back-to-back matches in real time, simulated 100–150 ms ping,
+67 minutes in total.
+
+| Check | Result |
+|---|---|
+| All 20 matches finished | PASS (150–226 s each) |
+| No server crash or error | PASS (memory steady at about 165 MB) |
+| Every client agreed on the winner | PASS |
+| Replays reproduce the server state exactly (no desync) | PASS, all 20 |
+| Server keeps up | PASS (0.29 ms average tick; worst single tick 141 ms) |
+| Own-movement prediction: < 2% of acks off by > 1 unit, in every match | **FAIL in 1 of 20** (match 3: 2.32%; the other 19 were 0.35–1.83%) |
+
+The prediction misses are small (0.01–0.08 units on average, about 20 units at worst)
+and are smoothed out on screen. They come from things the client can't know in advance:
+being shoved by another player, and picking up a weapon that changes your move speed.
+The simulated players crowd together more than people do, so a real game should see fewer.
+The largest gap between snapshots was 205 ms, and 291 of 7.4 million inputs arrived too
+bunched up and were dropped.
+
 ## Playtest (Phase 0 "done" check)
 
 Goal: **5 people each play 10 matches without being told how, and most want another game.**
