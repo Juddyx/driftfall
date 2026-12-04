@@ -1,0 +1,11 @@
+{
+  "name": "driftfall",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Driftfall: a casual top-down 32-player battle royale (browser, canvas, no engine).",
+  "scripts": {
+    "test": "node test.js",
+    "build": "node build.js"
+  },
+  "license": "UNLICENSED"
+}
